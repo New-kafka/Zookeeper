@@ -1,11 +1,10 @@
+// Package routes holds the public HTTP paths of the coordinator.
 package routes
 
 const (
-	RoutePush   = "/key/{key}/push"
-	RoutePop    = "/key/{key}/pop"
-	RouteFront  = "/front"
-	RouteKey    = "/key"
-	RouteMaster = "/key/{key}/set_master"
-	RouteExport = "/export"
-	RouteImport = "/import"
+	Push      = "/push"
+	PushBatch = "/push_batch"
+	Pop       = "/pop"
+	Queues    = "/queues"
+	Brokers   = "/brokers"
 )

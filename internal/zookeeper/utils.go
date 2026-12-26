@@ -1,210 +1,180 @@
 package zookeeper
 
 import (
-	"Zookeeper/internal/broker"
+	"context"
 	"database/sql"
+	"fmt"
+	"sort"
 	"time"
+
+	"Zookeeper/internal/broker"
 
 	log "github.com/sirupsen/logrus"
 )
 
-// GetBrokers returns all brokers in the cluster, including the master and replicas
-// which are responsible for the key
-func (s *Zookeeper) GetBrokers(key string) []*broker.Client {
-	log.WithFields(log.Fields{
-		"key": key,
-	}).Info("Get brokers")
-
-	master := s.GetMasterBroker(key)
-	replicas := s.GetReplicaBrokers(key)
-	if master != nil {
-		replicas = append(replicas, master)
-	}
-	return replicas
+// queryer is satisfied by *sql.DB and *sql.Tx.
+type queryer interface {
+	QueryContext(ctx context.Context, query string, args ...interface{}) (*sql.Rows, error)
 }
 
-// GetMasterBroker returns the master broker responsible for the key
-func (s *Zookeeper) GetMasterBroker(key string) *broker.Client {
-	log.WithFields(log.Fields{
-		"key": key,
-	}).Info("Get master broker")
+// keyPlacement is where one key lives: its master (if any row says so) and its replicas.
+type keyPlacement struct {
+	hasMaster bool           // a master row exists in the queues table
+	master    *broker.Client // nil when the master row names a broker that is not configured
+	replicas  []*broker.Client
+	// stale marks replicas with a pending replica_repairs row. They missed writes, so they must never be
+	// promoted to master.
+	stale map[string]bool
+}
 
-	rows, err := s.db.Query("SELECT * FROM queues WHERE queue = $1 AND is_master = True", key)
+// loadPlacement reads every placement row of key in one query. Rows naming unconfigured brokers are skipped
+// with a warning; nil brokers never reach callers.
+func (z *Zookeeper) loadPlacement(ctx context.Context, q queryer, key string) (*keyPlacement, error) {
+	rows, err := q.QueryContext(ctx,
+		`SELECT q.queue, q.broker, COALESCE(q.is_master, false),
+		        EXISTS (SELECT 1 FROM replica_repairs rr WHERE rr.queue = q.queue AND rr.broker = q.broker)
+		 FROM queues q WHERE q.queue = $1`, key)
 	if err != nil {
-		log.WithFields(log.Fields{
-			"key": key,
-		}).Warnf("Couldn't get master broker: %s", err.Error())
-		return nil
+		return nil, fmt.Errorf("load placement of %s: %w", key, err)
 	}
+	defer rows.Close()
 
-	defer func(rows *sql.Rows) {
-		err := rows.Close()
-		if err != nil {
-			log.WithFields(log.Fields{
-				"key": key,
-			}).Warnf("Couldn't close rows: %s", err.Error())
-		}
-	}(rows)
-
+	p := &keyPlacement{stale: make(map[string]bool)}
 	for rows.Next() {
-		var key string
-		var brokerName string
-		var isMaster bool
-		err = rows.Scan(&key, &isMaster, &brokerName)
-		if err != nil {
-			log.WithFields(log.Fields{
-				"key":       key,
-				"broker":    brokerName,
-				"is_master": isMaster,
-			}).Warn(err.Error())
-			return nil
+		var queue, brokerName string
+		var isMaster, pendingRepair bool
+		if err := rows.Scan(&queue, &brokerName, &isMaster, &pendingRepair); err != nil {
+			return nil, fmt.Errorf("scan placement of %s: %w", key, err)
 		}
+		b := z.byName[brokerName]
 		if isMaster {
-			return s.brokers[brokerName]
+			p.hasMaster = true
+			p.master = b
+			continue
 		}
+		if pendingRepair {
+			p.stale[brokerName] = true
+		}
+		if b == nil {
+			log.WithFields(log.Fields{"key": key, "broker": brokerName}).
+				Warn("placement names a broker that is not configured; skipping replica")
+			continue
+		}
+		p.replicas = append(p.replicas, b)
 	}
-	return nil
+	if err := rows.Err(); err != nil {
+		return nil, fmt.Errorf("read placement of %s: %w", key, err)
+	}
+	return p, nil
 }
 
-// GetReplicaBrokers returns the replica brokers responsible for the key
-func (s *Zookeeper) GetReplicaBrokers(key string) []*broker.Client {
-	log.WithFields(log.Fields{
-		"key": key,
-	}).Info("Get replica brokers")
-
-	rows, err := s.db.Query("SELECT * FROM queues WHERE queue = $1 AND is_master = False", key)
+// GetMasterBroker returns the master of key, or nil if the key has no master.
+func (z *Zookeeper) GetMasterBroker(ctx context.Context, key string) (*broker.Client, error) {
+	p, err := z.loadPlacement(ctx, z.db, key)
 	if err != nil {
-		log.WithFields(log.Fields{
-			"key": key,
-		}).Warnf("Couldn't get replica brokers: %s", err.Error())
-		return []*broker.Client{}
+		return nil, err
 	}
-
-	defer func(rows *sql.Rows) {
-		err := rows.Close()
-		if err != nil {
-			log.WithFields(log.Fields{
-				"key": key,
-			}).Warnf("Couldn't close rows: %s", err.Error())
-		}
-	}(rows)
-
-	result := []*broker.Client{}
-	for rows.Next() {
-		var key string
-		var brokerName string
-		var isMaster bool
-		err := rows.Scan(&key, &isMaster, &brokerName)
-		if err != nil {
-			log.WithFields(log.Fields{
-				"key":       key,
-				"broker":    brokerName,
-				"is_master": isMaster,
-			}).Warn(err.Error())
-		}
-		if !isMaster {
-			result = append(result, s.brokers[brokerName])
-		}
-	}
-	return result
+	return p.master, nil
 }
 
-// AssignKey assigns the queueName to a random broker in the cluster as the master
-// and assigns the queueName to the remaining brokers in the cluster as replicas
-// TODO: balance the load better than a simple random
-//
-// TODO: add a replica factor k and add queue to k brokers
-func (s *Zookeeper) AssignKey(key string) error {
-	log.WithFields(log.Fields{
-		"key": key,
-	}).Info("Assign key to a broker")
-
-	brokers := s.GetFreeBrokers(s.replica)
-
-	for index, b := range brokers {
-		var isMaster bool = false
-		if index == 0 {
-			isMaster = true
-		}
-
-		log.WithFields(log.Fields{
-			"key":       key,
-			"broker":    b.Name,
-			"is_master": isMaster,
-		}).Debug("Assign key to broker with details")
-
-		err := b.AddKey(key, isMaster)
-		if err != nil {
-			log.WithFields(log.Fields{
-				"key":       key,
-				"broker":    b.Name,
-				"is_master": isMaster,
-			}).Warnf("Couldn't add key to broker upstream: %s", err.Error())
-			return err
-		}
-
-		_, err = s.db.Exec("INSERT INTO queues (queue, broker, is_master) VALUES ($1, $2, $3)", key, b.Name, isMaster)
-		if err != nil {
-			log.WithFields(log.Fields{
-				"key":       key,
-				"broker":    b.Name,
-				"is_master": isMaster,
-			}).Warnf("Couldn't add key to database: %s", err.Error())
-			return err
-		}
+// GetReplicaBrokers returns the replicas of key. Nil entries are never returned.
+func (z *Zookeeper) GetReplicaBrokers(ctx context.Context, key string) ([]*broker.Client, error) {
+	p, err := z.loadPlacement(ctx, z.db, key)
+	if err != nil {
+		return nil, err
 	}
-	return nil
+	return p.replicas, nil
 }
 
-func (s *Zookeeper) GetFreeBrokers(count int) []*broker.Client {
-	log.WithFields(log.Fields{
-		"count": count,
-	}).Info("Get free brokers")
-
-	type MinimumLatencyBroker struct {
-		broker  *broker.Client
-		latency time.Duration
+// GetBrokers returns the master (when present) followed by the replicas of key, with nil entries skipped.
+func (z *Zookeeper) GetBrokers(ctx context.Context, key string) ([]*broker.Client, error) {
+	p, err := z.loadPlacement(ctx, z.db, key)
+	if err != nil {
+		return nil, err
 	}
-	var list []MinimumLatencyBroker
+	out := make([]*broker.Client, 0, len(p.replicas)+1)
+	if p.master != nil {
+		out = append(out, p.master)
+	}
+	for _, r := range p.replicas {
+		if r != nil {
+			out = append(out, r)
+		}
+	}
+	return out, nil
+}
 
-	for _, b := range s.brokers {
-		if !b.Health {
+// candidate is a broker snapshot used for ranking. It is separate from *broker.Client so the ranking can be
+// unit tested with fixed latencies.
+type candidate struct {
+	client  *broker.Client
+	name    string
+	healthy bool
+	latency time.Duration
+}
+
+// snapshot captures health and latency of each non-nil broker.
+func snapshot(list []*broker.Client) []candidate {
+	out := make([]candidate, 0, len(list))
+	for _, b := range list {
+		if b == nil {
 			continue
 		}
-		log.WithFields(log.Fields{
-			"broker":  b.Name,
-			"latency": b.Latency,
-		}).Debug("Broker is healthy")
+		out = append(out, candidate{client: b, name: b.Name, healthy: b.Healthy(), latency: b.Latency()})
+	}
+	return out
+}
 
-		if len(list) < count {
-			list = append(list, MinimumLatencyBroker{
-				broker:  b,
-				latency: b.Latency,
-			})
-			continue
-		}
-
-		maximumIndex := -1
-		maximumLatency := time.Duration(0)
-		for index, item := range list {
-			if item.latency < maximumLatency {
-				maximumIndex = index
-				maximumLatency = item.latency
-			}
-		}
-		if maximumLatency > b.Latency {
-			list[maximumIndex] = MinimumLatencyBroker{
-				broker:  b,
-				latency: b.Latency,
-			}
+// pickLowestLatency returns up to n healthy candidates, lowest latency first, ties broken by name.
+// The result is deterministic for a given input.
+func pickLowestLatency(cands []candidate, n int) []candidate {
+	healthy := make([]candidate, 0, len(cands))
+	for _, c := range cands {
+		if c.healthy {
+			healthy = append(healthy, c)
 		}
 	}
-	var res []*broker.Client
-	for _, item := range list {
-		log.WithFields(log.Fields{
-			"broker": item.broker.Name,
-		}).Info("Selected broker")
-		res = append(res, item.broker)
+	sort.SliceStable(healthy, func(i, j int) bool {
+		if healthy[i].latency != healthy[j].latency {
+			return healthy[i].latency < healthy[j].latency
+		}
+		return healthy[i].name < healthy[j].name
+	})
+	if n < 0 {
+		n = 0
 	}
-	return res
+	if n > len(healthy) {
+		n = len(healthy)
+	}
+	return healthy[:n]
+}
+
+// clientsOf maps candidates back to their clients.
+func clientsOf(cands []candidate) []*broker.Client {
+	out := make([]*broker.Client, 0, len(cands))
+	for _, c := range cands {
+		out = append(out, c.client)
+	}
+	return out
+}
+
+// sortByLatency returns the healthy brokers of list, lowest latency first, ties by name.
+func sortByLatency(list []*broker.Client) []*broker.Client {
+	return clientsOf(pickLowestLatency(snapshot(list), len(list)))
+}
+
+// GetFreeBrokers returns up to count healthy brokers, lowest latency first.
+func (z *Zookeeper) GetFreeBrokers(count int) []*broker.Client {
+	return clientsOf(pickLowestLatency(snapshot(z.brokers), count))
+}
+
+// healthyBrokers returns every healthy broker, in name order.
+func (z *Zookeeper) healthyBrokers() []*broker.Client {
+	out := make([]*broker.Client, 0, len(z.brokers))
+	for _, b := range z.brokers {
+		if b.Healthy() {
+			out = append(out, b)
+		}
+	}
+	return out
 }

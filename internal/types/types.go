@@ -1,43 +1,21 @@
+// Package types holds the coordinator's request and row types.
 package types
 
-type PushRequest struct {
-	Key   string `json:"key" binding:"required"`
-	Value []byte `json:"value" binding:"required"`
-}
-
-type PushResponse struct {
-	Message string `json:"message"`
-}
-
+// Element is a push request body. Value may be empty; it is base64 on the wire.
 type Element struct {
-	Key   string `json:"key" binding:"required"`
-	Value []byte `json:"value" binding:"required"`
-}
-
-type ExportRequest struct {
-	Key string `json:"key" binding:"required"`
-}
-
-type ExportResponse struct {
-	Values [][]byte `json:"values" binding:"required"`
-}
-
-type ImportRequest struct {
-	Key      string   `json:"key" binding:"required"`
-	Values   [][]byte `json:"values" binding:"required"`
-	IsMaster bool     `json:"isMaster" binding:"required"`
-}
-
-type PopResponse struct {
 	Key   string `json:"key"`
 	Value []byte `json:"value"`
 }
 
-type AddKeyRequest struct {
-	Key      string `json:"key"`
-	IsMaster bool   `json:"isMaster"`
+// PushBatchRequest is a push_batch request body.
+type PushBatchRequest struct {
+	Key    string   `json:"key"`
+	Values [][]byte `json:"values"`
 }
 
-type KeySetMasterRequest struct {
-	MasterStatus bool `json:"masterStatus"`
+// QueueRow is one row of the placement table, served by GET /queues.
+type QueueRow struct {
+	Queue    string `json:"queue"`
+	Broker   string `json:"broker"`
+	IsMaster bool   `json:"is_master"`
 }
