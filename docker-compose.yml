@@ -1,124 +1,155 @@
-version: "3.8"
+# Standalone Zookeeper stack for development.
+#
+#   docker compose up -d                 -> zookeeper1, zookeeper2 + postgres-zookeeper (no registry login needed)
+#   docker compose --profile ha up -d    -> also starts the Patroni HA pair (needs etcd, see README)
+#
+# Only the zookeeper API ports (8001, 8002 -> container 8000) are published. Postgres is not.
+# Brokers are not part of this file; use ../deployment for the full stack.
 
 services:
-  zookeeper1:
-    container_name: "zookeeper1"
-    image: ghcr.io/new-kafka/zookeeper:latest
+  postgres-zookeeper:
+    image: postgres:13
+    restart: unless-stopped
+    environment:
+      POSTGRES_USER: postgres
+      POSTGRES_DB: postgres
+      POSTGRES_PASSWORD: ${POSTGRES_PASSWORD:-postgres}
+    volumes:
+      - ./data/postgres-zookeeper:/var/lib/postgresql/data
+      - ./init.sql:/docker-entrypoint-initdb.d/init.sql:ro
     healthcheck:
-      test: curl --fail http://localhost:8000/healthz || exit 1
-      interval: 1m
-      timeout: 30s
-      retries: 3
+      test: ["CMD-SHELL", "pg_isready -U postgres"]
+      interval: 5s
+      timeout: 5s
+      retries: 5
+    networks:
+      - qms
+
+  zookeeper1:
+    image: ghcr.io/new-kafka/zookeeper:${QMS_ZOOKEEPER_TAG:-${QMS_IMAGE_TAG:-latest}}
+    restart: unless-stopped
+    environment:
+      # Overrides postgres.password from the image's sample config (env POSTGRES_PASSWORD).
+      POSTGRES_PASSWORD: ${POSTGRES_PASSWORD:-postgres}
+      ZK_API_KEY: ${ZK_API_KEY:-}
+      ZK_BROKER_API_KEY: ${BROKER_API_KEY:-}
     ports:
       - "8001:8000"
-    volumes:
-      - ./zookeeper/config:/app/config
+    healthcheck:
+      test: ["CMD", "curl", "-fsS", "http://localhost:8000/healthz"]
+      interval: 15s
+      timeout: 5s
+      retries: 5
     depends_on:
       postgres-zookeeper:
         condition: service_healthy
     networks:
-      - kafka
+      - edge
+      - qms
 
   zookeeper2:
-    container_name: "zookeeper2"
-    image: ghcr.io/new-kafka/zookeeper:latest
-    healthcheck:
-      test: curl --fail http://localhost:8000/healthz || exit 1
-      interval: 1m
-      timeout: 30s
-      retries: 3
+    image: ghcr.io/new-kafka/zookeeper:${QMS_ZOOKEEPER_TAG:-${QMS_IMAGE_TAG:-latest}}
+    restart: unless-stopped
+    environment:
+      POSTGRES_PASSWORD: ${POSTGRES_PASSWORD:-postgres}
+      ZK_API_KEY: ${ZK_API_KEY:-}
+      ZK_BROKER_API_KEY: ${BROKER_API_KEY:-}
     ports:
       - "8002:8000"
-    volumes:
-      - ./zookeeper/config:/app/config
+    healthcheck:
+      test: ["CMD", "curl", "-fsS", "http://localhost:8000/healthz"]
+      interval: 15s
+      timeout: 5s
+      retries: 5
     depends_on:
       postgres-zookeeper:
         condition: service_healthy
     networks:
-      - kafka
+      - edge
+      - qms
 
+  # ---- HA profile: Patroni-managed Postgres. Requires an etcd cluster (etcd1..etcd3),
+  # which is NOT defined in this repo. The profile will not start until that exists.
+  # Image is from a private registry; a `docker login` to it is required.
   zookeeper-patroni1:
-    container_name: "zookeeper-patroni1"
     image: registry.cafebazaar.ir:5000/infrastructure/integration/sib/ansible/patroni/patroni:1.1.10
+    profiles: ["ha"]
     hostname: zookeeper-patroni1
-    restart: always
+    restart: unless-stopped
+    environment:
+      BACKUP_DIR: /home/postgres/backups
+      MAX_BACKUP_COUNT: 30
+      POSTGRES_BACKUP_USER: postgres
+      PATRONI_ETCD3_HOSTS: etcd1:2379,etcd2:2379,etcd3:2379
+      PATRONI_SCOPE: postgres
+      PATRONI_NAME: zookeeper-patroni1
+      PATRONI_RESTAPI_CONNECT_ADDRESS: zookeeper-patroni1:8008
+      PATRONI_RESTAPI_LISTEN: 0.0.0.0:8008
+      PATRONI_POSTGRESQL_CONNECT_ADDRESS: zookeeper-patroni1:5432
+      PATRONI_POSTGRESQL_LISTEN: 0.0.0.0:5432
+      PATRONI_POSTGRESQL_DATA_DIR: /home/postgres/data
+      PATRONI_REPLICATION_SSLMODE: disable
+      PATRONI_SUPERUSER_SSLMODE: disable
+      PATRONI_SUPERUSER_USERNAME: postgres
+      PATRONI_SUPERUSER_PASSWORD: ${PATRONI_SUPERUSER_PASSWORD:-postgres}
+      PATRONI_REPLICATION_USERNAME: kafka_replication
+      PATRONI_REPLICATION_PASSWORD: ${PATRONI_REPLICATION_PASSWORD:-replication}
+      PATRONI_RESTAPI_USERNAME: patroni-api-admin
+      PATRONI_RESTAPI_PASSWORD: ${PATRONI_RESTAPI_PASSWORD:-patroni-api}
+      PATRONI_admin_PASSWORD: ${PATRONI_ADMIN_PASSWORD:-admin}
+      PATRONI_admin_OPTIONS: createdb
     healthcheck:
       test: ["CMD", "curl", "-f", "http://localhost:8008/health"]
       interval: 30s
       timeout: 5s
       retries: 3
       start_period: 1m
-
-    environment:
-      - BACKUP_DIR=/home/postgres/backups
-      - MAX_BACKUP_COUNT=30
-      - POSTGRES_BACKUP_USER=postgres
-      - PATRONI_ETCD3_HOSTS='etcd1:2379','etcd2:2379','etcd3:2379',
-      - PATRONI_SCOPE=postgres
-      - PATRONI_RESTAPI_CONNECT_ADDRESS=etcd1:8008
-      - PATRONI_POSTGRESQL_CONNECT_ADDRESS=etcd1:7432
-      - PATRONI_RESTAPI_LISTEN=0.0.0.0:8008
-      - PATRONI_POSTGRESQL_LISTEN=0.0.0.0:5432
-      - PATRONI_POSTGRESQL_DATA_DIR=/home/postgres/data
-      - PATRONI_REPLICATION_SSLMODE=disable
-      - PATRONI_SUPERUSER_SSLMODE=disable
-      - PATRONI_RESTAPI_USERNAME=patroni-api-admin
-      - PATRONI_RESTAPI_PASSWORD=0bdd0b25a9ba3245240fd784a63c1622
-      - PATRONI_SUPERUSER_USERNAME=postgres
-      - PATRONI_SUPERUSER_PASSWORD=A1kXZHbzVhLwtg98KR76
-      - PATRONI_REPLICATION_USERNAME=kafka_replication
-      - PATRONI_REPLICATION_PASSWORD=b475ff40dd67sazd6dfef9f23e05136b7
-      - PATRONI_admin_PASSWORD=43c525f7177ce97ds99763c691533f1e4
-      - PATRONI_admin_OPTIONS=createdb,
-      - PATRONI_NAME=zookeeper-patroni1
-    ports:
-      - "8008:8008"
-      - "7432:5432"
     volumes:
-      - ./zookeeper/data:/home/postgresql/data
-      - ./zookeeper/init.sql:/docker-entrypoint-initdb.d/init.sql
+      - ./data/patroni1:/home/postgres/data
+      - ./init.sql:/docker-entrypoint-initdb.d/init.sql:ro
+    networks:
+      - qms
 
   zookeeper-patroni2:
-    container_name: "zookeeper-patroni2"
     image: registry.cafebazaar.ir:5000/infrastructure/integration/sib/ansible/patroni/patroni:1.1.10
+    profiles: ["ha"]
     hostname: zookeeper-patroni2
-    restart: always
+    restart: unless-stopped
+    environment:
+      BACKUP_DIR: /home/postgres/backups
+      MAX_BACKUP_COUNT: 30
+      POSTGRES_BACKUP_USER: postgres
+      PATRONI_ETCD3_HOSTS: etcd1:2379,etcd2:2379,etcd3:2379
+      PATRONI_SCOPE: postgres
+      PATRONI_NAME: zookeeper-patroni2
+      PATRONI_RESTAPI_CONNECT_ADDRESS: zookeeper-patroni2:8008
+      PATRONI_RESTAPI_LISTEN: 0.0.0.0:8008
+      PATRONI_POSTGRESQL_CONNECT_ADDRESS: zookeeper-patroni2:5432
+      PATRONI_POSTGRESQL_LISTEN: 0.0.0.0:5432
+      PATRONI_POSTGRESQL_DATA_DIR: /home/postgres/data
+      PATRONI_REPLICATION_SSLMODE: disable
+      PATRONI_SUPERUSER_SSLMODE: disable
+      PATRONI_SUPERUSER_USERNAME: postgres
+      PATRONI_SUPERUSER_PASSWORD: ${PATRONI_SUPERUSER_PASSWORD:-postgres}
+      PATRONI_REPLICATION_USERNAME: kafka_replication
+      PATRONI_REPLICATION_PASSWORD: ${PATRONI_REPLICATION_PASSWORD:-replication}
+      PATRONI_RESTAPI_USERNAME: patroni-api-admin
+      PATRONI_RESTAPI_PASSWORD: ${PATRONI_RESTAPI_PASSWORD:-patroni-api}
+      PATRONI_admin_PASSWORD: ${PATRONI_ADMIN_PASSWORD:-admin}
+      PATRONI_admin_OPTIONS: createdb
     healthcheck:
       test: ["CMD", "curl", "-f", "http://localhost:8008/health"]
       interval: 30s
       timeout: 5s
       retries: 3
       start_period: 1m
-
-    environment:
-      - BACKUP_DIR=/home/postgres/backups
-      - MAX_BACKUP_COUNT=30
-      - POSTGRES_BACKUP_USER=postgres
-      - PATRONI_ETCD3_HOSTS='etcd1:2379','etcd2:2379','etcd3:2379',
-      - PATRONI_SCOPE=postgres
-      - PATRONI_RESTAPI_CONNECT_ADDRESS=etcd2:8008
-      - PATRONI_POSTGRESQL_CONNECT_ADDRESS=etcd2:7432
-      - PATRONI_RESTAPI_LISTEN=0.0.0.0:8008
-      - PATRONI_POSTGRESQL_LISTEN=0.0.0.0:5432
-      - PATRONI_POSTGRESQL_DATA_DIR=/home/postgres/data
-      - PATRONI_REPLICATION_SSLMODE=disable
-      - PATRONI_SUPERUSER_SSLMODE=disable
-      - PATRONI_RESTAPI_USERNAME=patroni-api-admin
-      - PATRONI_RESTAPI_PASSWORD=0bdd0b25a9ba3245240fd784a63c1622
-      - PATRONI_SUPERUSER_USERNAME=postgres
-      - PATRONI_SUPERUSER_PASSWORD=A1kXZHbzVhLwtg98KR76
-      - PATRONI_REPLICATION_USERNAME=kafka_replication
-      - PATRONI_REPLICATION_PASSWORD=b475ff40dd67sazd6dfef9f23e05136b7
-      - PATRONI_admin_PASSWORD=43c525f7177ce97ds99763c691533f1e4
-      - PATRONI_admin_OPTIONS=createdb,
-      - PATRONI_NAME=zookeeper-patroni2
-    ports:
-      - "8008:8008"
-      - "7432:5432"
     volumes:
-      - ./zookeeper/data:/home/postgresql/data
-      - ./zookeeper/init.sql:/docker-entrypoint-initdb.d/init.sql
+      - ./data/patroni2:/home/postgres/data
+      - ./init.sql:/docker-entrypoint-initdb.d/init.sql:ro
+    networks:
+      - qms
 
 networks:
-    kafka:
-        driver: bridge
+  edge: {}
+  qms:
+    internal: true

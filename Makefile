@@ -1,22 +1,27 @@
-GO_VARS := CGO_ENABLED=0 GOOS=linux GOARCH=amd64 GO111MODULE=on
+GO_VARS := CGO_ENABLED=0 GOOS=linux GOARCH=amd64
 
-.PHONY: resolve
+.PHONY: resolve vet test test-race build run clean
+
 resolve:
 	@echo "Resolving dependencies..."
-	$(GO_VARS) go mod tidy
-	$(GO_VARS) go mod vendor
+	go mod tidy
 
-.PHONY: test
+vet:
+	go vet ./...
+
+# Unit tests always run. Database-backed tests run only when TEST_DATABASE_URL is set.
 test:
-	@echo "Running tests..."
-	@go test -v ./...
+	go test ./...
 
-.PHONY: build
+test-race:
+	go test -race ./...
+
 build:
 	@echo "Building..."
-	$(GO_VARS) go build -mod=vendor -a -o ./bin/zookeeper ./cmd/main.go
+	$(GO_VARS) go build -o ./bin/zookeeper ./cmd
 
-.PHONY: run
-run:
-	@echo "Running..."
-	@./bin/zookeeper
+run: build
+	./bin/zookeeper
+
+clean:
+	rm -rf ./bin

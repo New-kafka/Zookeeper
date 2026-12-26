@@ -1,15 +1,49 @@
-health_check_path: "/healthz"
-broker_health_check_interval: 10s
-auto_scaling_interval: 15s
-scale_factor: 2
+# Zookeeper sample configuration. Copy to config/config.yml (the Dockerfile does this).
+#
+# Secrets can be overridden from the environment:
+#   ZK_API_KEY        -> api_key         (protects /push, /push_batch, /pop, /queues, /brokers)
+#   ZK_BROKER_API_KEY -> broker_api_key  (sent as X-API-Key to every broker)
+
 port: 8000
+log_level: info
+health_check_path: "/healthz"
+
+# Copies per key: one master plus (replica - 1) replicas. Must be >= 1 and <= number of brokers.
 replica: 1
+
+# Interval between health checks of each broker. The leader also runs replica repair on this interval.
+broker_health_check_interval: 10s
+# Timeout for every request to a broker.
+broker_request_timeout: 5s
+# Consecutive failed health checks before a broker is marked unhealthy and failover runs.
+broker_failure_threshold: 3
+
+# Interval at which the leader considers moving one key from the slowest to the fastest broker.
+auto_scaling_interval: 15s
+# A key is moved only when slowest latency > scale_factor * fastest latency.
+scale_factor: 2
+
+# When false (default), a broker that rejoins after a failure keeps the copies it holds and nothing is deleted
+# automatically. Its masters for keys that were failed over may still be served by pop: remove them manually or
+# set this to true. When true, the leader deletes copies the placement table does not assign to the rejoined broker,
+# but refuses (logs an error, deletes nothing) when the placement looks empty or wrong.
+allow_rejoin_cleanup: false
+
+# Empty means no authentication on the protected routes.
+api_key: ""
+# Empty means no X-API-Key header is sent to brokers.
+broker_api_key: ""
+
+# Broker base URLs. name must be unique; host must be an absolute http(s) URL.
 brokers:
   - name: "node1"
     host: "http://broker:8080"
+
+# Coordinator placement database. Keep the password out of version control and override it in production.
 postgres:
   host: "postgres-zookeeper"
   port: 5432
   dbname: "postgres"
   user: "postgres"
   password: "postgres"
+  sslmode: "disable"
